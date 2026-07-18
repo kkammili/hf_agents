@@ -19,7 +19,7 @@ class BasicAgent:
         print(f"Agent returning fixed answer: {fixed_answer}")
         return fixed_answer
 
-def run_and_submit_all( profile: gr.OAuthProfile | None):
+def run_and_submit_all(profile = None):
     """
     Fetches all questions, runs the BasicAgent on them, submits all answers,
     and displays the results.
@@ -158,7 +158,7 @@ with gr.Blocks() as demo:
         """
     )
 
-    gr.LoginButton()
+    # gr.LoginButton()  # Disabled for local testing
 
     run_button = gr.Button("Run Evaluation & Submit All Answers")
 
