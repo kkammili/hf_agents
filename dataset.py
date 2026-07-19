@@ -11,7 +11,12 @@ def _load_rows_by_task_id():
         return
 
     token = os.getenv("HF_TOKEN")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = {
+        "User-Agent": "hf-gaia-agent/1.0 (+https://huggingface.co/spaces; contact: local-dev)",
+        "Accept": "application/json,text/plain,*/*",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     base_url = "https://datasets-server.huggingface.co/rows"
     params = {
         "dataset": "gaia-benchmark/GAIA",

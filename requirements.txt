@@ -1,3 +1,13 @@
 gradio[oauth]
 requests
 python-dotenv
+pandas
+openpyxl
+python-docx
+pypdf
+pillow
+pytesseract
+numpy
+rapidocr-onnxruntime
+yt-dlp
+youtube-transcript-api

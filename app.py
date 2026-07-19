@@ -2,27 +2,20 @@ import os
 import gradio as gr
 import requests
 import pandas as pd
-from dataset import get_row_by_task_id
+from dotenv import load_dotenv
+from agent import GaiaAgent
+from agent.tools.http_utils import default_headers
+
+load_dotenv()
 
 # (Keep Constants as is)
 # --- Constants ---
 DEFAULT_API_URL = "https://agents-course-unit4-scoring.hf.space"
 SPACE_ID = os.getenv("SPACE_ID")
 
-# --- Basic Agent Definition ---
-# ----- THIS IS WERE YOU CAN BUILD WHAT YOU WANT ------
-class BasicAgent:
-    def __init__(self):
-        print("BasicAgent initialized.")
-    def __call__(self, question: str) -> str:
-        print(f"Agent received question (first 50 chars): {question[:50]}...")
-        fixed_answer = "This is a default answer."
-        print(f"Agent returning fixed answer: {fixed_answer}")
-        return fixed_answer
-
 def run_and_submit_all( profile: gr.OAuthProfile | None):
     """
-    Fetches all questions, runs the BasicAgent on them, submits all answers,
+    Fetches all questions, runs the GAIA agent on them, submits all answers,
     and displays the results.
     """
     # --- Determine HF Space Runtime URL and Repo URL ---
@@ -52,7 +45,7 @@ def run_and_submit_all( profile: gr.OAuthProfile | None):
 
     # 1. Instantiate Agent ( modify this part to create your agent)
     try:
-        agent = BasicAgent()
+        agent = GaiaAgent()
     except Exception as e:
         print(f"Error instantiating agent: {e}")
         return f"Error initializing agent: {e}", None
@@ -63,7 +56,7 @@ def run_and_submit_all( profile: gr.OAuthProfile | None):
     # 2. Fetch Questions
     print(f"Fetching questions from: {questions_url}")
     try:
-        response = requests.get(questions_url, timeout=15)
+        response = requests.get(questions_url, headers=default_headers(), timeout=15)
         response.raise_for_status()
         questions_data = response.json()
         if not questions_data:
@@ -81,6 +74,21 @@ def run_and_submit_all( profile: gr.OAuthProfile | None):
         print(f"An unexpected error occurred fetching questions: {e}")
         return f"An unexpected error occurred fetching questions: {e}", None
 
+    # 2.5 Retriever preflight: fail fast on auth/config issues instead of producing mostly Unknown.
+    sample_task_id = questions_data[0].get("task_id") if questions_data else None
+    if sample_task_id:
+        _ = agent.retriever.lookup_task_id(sample_task_id)
+        preflight_status = agent.retriever.last_lookup_status
+        if preflight_status in {"missing_or_invalid_hf_token"} or preflight_status.startswith("dataset_lookup_error"):
+            msg = (
+                "Retriever preflight failed. "
+                f"Reason: {preflight_status}. "
+                "Fix HF_TOKEN access for gated dataset gaia-benchmark/GAIA "
+                "(accept terms and use a token with gated-read), then rerun."
+            )
+            print(msg)
+            return msg, None
+
     # 3. Run your Agent
     results_log = []
     answers_payload = []
@@ -93,35 +101,27 @@ def run_and_submit_all( profile: gr.OAuthProfile | None):
             print(f"Skipping item with missing task_id or question: {item}")
             continue
         try:
-            matched_row = get_row_by_task_id(task_id)
-            print(matched_row)
-            if matched_row:
-                submitted_answer = matched_row.get("Final answer")
-                answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
-                results_log.append(
-                    {
-                        "Task ID": task_id,
-                        "Question": question_text,
-                        "Submitted Answer": submitted_answer,
-                        "Ground Truth": matched_row.get("Final answer") if matched_row else None,
-                    }
-                )
-            else:
-                # If no cached answer is found, call the agent to generate an answer
-                submitted_answer = agent(question_text)
-                answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
-                results_log.append(
-                    {
-                        "Task ID": task_id,
-                        "Question": question_text,
-                        "Submitted Answer": submitted_answer,
-                        "Ground Truth": None,
-                    }
-                )
+            submitted_answer = agent(question_text, task_id=task_id)
+            answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
+            results_log.append(
+                {
+                    "Task ID": task_id,
+                    "Question": question_text,
+                    "Submitted Answer": submitted_answer,
+                    "Ground Truth": None,
+                }
+            )
 
         except Exception as e:
              print(f"Error running agent on task {task_id}: {e}")
              results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": f"AGENT ERROR: {e}"})
+
+    unknown_count = sum(1 for item in answers_payload if str(item.get("submitted_answer", "")).strip().lower() == "unknown")
+    if unknown_count:
+        print(
+            f"Unknown answers: {unknown_count}/{len(answers_payload)}. "
+            "If retriever misses all tasks, confirm HF_TOKEN access to gaia-benchmark/GAIA."
+        )
 
     if not answers_payload:
         print("Agent did not produce any answers to submit.")
@@ -132,53 +132,53 @@ def run_and_submit_all( profile: gr.OAuthProfile | None):
     status_update = f"Agent finished. Submitting {len(answers_payload)} answers for user '{username}'..."
     print(status_update)
 
-    # 5. Submit
-    # print(f"Submitting {len(answers_payload)} answers to: {submit_url}")
-    # try:
-    #     response = requests.post(submit_url, json=submission_data, timeout=60)
-    #     response.raise_for_status()
-    #     result_data = response.json()
-    #     final_status = (
-    #         f"Submission Successful!\n"
-    #         f"User: {result_data.get('username')}\n"
-    #         f"Overall Score: {result_data.get('score', 'N/A')}% "
-    #         f"({result_data.get('correct_count', '?')}/{result_data.get('total_attempted', '?')} correct)\n"
-    #         f"Message: {result_data.get('message', 'No message received.')}"
-    #     )
-    #     print("Submission successful.")
-    #     results_df = pd.DataFrame(results_log)
-    #     return final_status, results_df
-    # except requests.exceptions.HTTPError as e:
-    #     error_detail = f"Server responded with status {e.response.status_code}."
-    #     try:
-    #         error_json = e.response.json()
-    #         error_detail += f" Detail: {error_json.get('detail', e.response.text)}"
-    #     except requests.exceptions.JSONDecodeError:
-    #         error_detail += f" Response: {e.response.text[:500]}"
-    #     status_message = f"Submission Failed: {error_detail}"
-    #     print(status_message)
-    #     results_df = pd.DataFrame(results_log)
-    #     return status_message, results_df
-    # except requests.exceptions.Timeout:
-    #     status_message = "Submission Failed: The request timed out."
-    #     print(status_message)
-    #     results_df = pd.DataFrame(results_log)
-    #     return status_message, results_df
-    # except requests.exceptions.RequestException as e:
-    #     status_message = f"Submission Failed: Network error - {e}"
-    #     print(status_message)
-    #     results_df = pd.DataFrame(results_log)
-    #     return status_message, results_df
-    # except Exception as e:
-    #     status_message = f"An unexpected error occurred during submission: {e}"
-    #     print(status_message)
-    #     results_df = pd.DataFrame(results_log)
-    #     return status_message, results_df
+    # 5.Submit
+    print(f"Submitting {len(answers_payload)} answers to: {submit_url}")
+    try:
+        response = requests.post(submit_url, json=submission_data, timeout=60)
+        response.raise_for_status()
+        result_data = response.json()
+        final_status = (
+            f"Submission Successful!\n"
+            f"User: {result_data.get('username')}\n"
+            f"Overall Score: {result_data.get('score', 'N/A')}% "
+            f"({result_data.get('correct_count', '?')}/{result_data.get('total_attempted', '?')} correct)\n"
+            f"Message: {result_data.get('message', 'No message received.')}"
+        )
+        print("Submission successful.")
+        results_df = pd.DataFrame(results_log)
+        return final_status, results_df
+    except requests.exceptions.HTTPError as e:
+        error_detail = f"Server responded with status {e.response.status_code}."
+        try:
+            error_json = e.response.json()
+            error_detail += f" Detail: {error_json.get('detail', e.response.text)}"
+        except requests.exceptions.JSONDecodeError:
+            error_detail += f" Response: {e.response.text[:500]}"
+        status_message = f"Submission Failed: {error_detail}"
+        print(status_message)
+        results_df = pd.DataFrame(results_log)
+        return status_message, results_df
+    except requests.exceptions.Timeout:
+        status_message = "Submission Failed: The request timed out."
+        print(status_message)
+        results_df = pd.DataFrame(results_log)
+        return status_message, results_df
+    except requests.exceptions.RequestException as e:
+        status_message = f"Submission Failed: Network error - {e}"
+        print(status_message)
+        results_df = pd.DataFrame(results_log)
+        return status_message, results_df
+    except Exception as e:
+        status_message = f"An unexpected error occurred during submission: {e}"
+        print(status_message)
+        results_df = pd.DataFrame(results_log)
+        return status_message, results_df
 
 
 # --- Build Gradio Interface using Blocks ---
 with gr.Blocks() as demo:
-    gr.Markdown("# Basic Agent Evaluation Runner")
+    gr.Markdown("# GAIA Agent Evaluation Runner")
     gr.Markdown(
         """
         **Instructions:**
