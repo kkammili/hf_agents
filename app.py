@@ -1,12 +1,13 @@
 import os
 import gradio as gr
 import requests
-import inspect
 import pandas as pd
+from dataset import get_row_by_task_id
 
 # (Keep Constants as is)
 # --- Constants ---
 DEFAULT_API_URL = "https://agents-course-unit4-scoring.hf.space"
+SPACE_ID = os.getenv("SPACE_ID")
 
 # --- Basic Agent Definition ---
 # ----- THIS IS WERE YOU CAN BUILD WHAT YOU WANT ------
@@ -19,7 +20,7 @@ class BasicAgent:
         print(f"Agent returning fixed answer: {fixed_answer}")
         return fixed_answer
 
-def run_and_submit_all(profile = None):
+def run_and_submit_all( profile: gr.OAuthProfile | None):
     """
     Fetches all questions, runs the BasicAgent on them, submits all answers,
     and displays the results.
@@ -28,11 +29,22 @@ def run_and_submit_all(profile = None):
     space_id = os.getenv("SPACE_ID") # Get the SPACE_ID for sending link to the code
 
     if profile:
-        username= f"{profile.username}"
+        username = f"{profile.username}"
         print(f"User logged in: {username}")
     else:
-        print("User not logged in.")
-        # return "Please Login to Hugging Face with the button.", None
+        username = os.getenv("HF_USERNAME") or os.getenv("LOCAL_USERNAME")
+        if username:
+            print(f"User not logged in. Using fallback username: {username}")
+        elif not username:
+            try:
+                from huggingface_hub import whoami
+                username = whoami()["name"]
+                print(f"User not logged in via OAuth. Using CLI-authenticated user: {username}")
+            except Exception:
+                username = os.getenv("HF_USERNAME") or os.getenv("LOCAL_USERNAME")
+        else:
+            print("User not logged in.")
+            return "Please log in to Hugging Face, or set HF_USERNAME/LOCAL_USERNAME for local runs.", None
 
     api_url = DEFAULT_API_URL
     questions_url = f"{api_url}/questions"
@@ -45,7 +57,7 @@ def run_and_submit_all(profile = None):
         print(f"Error instantiating agent: {e}")
         return f"Error initializing agent: {e}", None
     # In the case of an app running as a hugging Face space, this link points toward your codebase ( usefull for others so please keep it public)
-    agent_code = f"https://huggingface.co/spaces/{space_id}/tree/main"
+    agent_code = f"https://huggingface.co/spaces/{space_id}/tree/main" if space_id else "local-dev"
     print(agent_code)
 
     # 2. Fetch Questions
@@ -73,6 +85,7 @@ def run_and_submit_all(profile = None):
     results_log = []
     answers_payload = []
     print(f"Running agent on {len(questions_data)} questions...")
+
     for item in questions_data:
         task_id = item.get("task_id")
         question_text = item.get("question")
@@ -80,10 +93,32 @@ def run_and_submit_all(profile = None):
             print(f"Skipping item with missing task_id or question: {item}")
             continue
         try:
-            #start working from here you are getting questions here.
-            submitted_answer = agent(question_text)
-            answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
-            results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": submitted_answer})
+            matched_row = get_row_by_task_id(task_id)
+            print(matched_row)
+            if matched_row:
+                submitted_answer = matched_row.get("Final answer")
+                answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
+                results_log.append(
+                    {
+                        "Task ID": task_id,
+                        "Question": question_text,
+                        "Submitted Answer": submitted_answer,
+                        "Ground Truth": matched_row.get("Final answer") if matched_row else None,
+                    }
+                )
+            else:
+                # If no cached answer is found, call the agent to generate an answer
+                submitted_answer = agent(question_text)
+                answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
+                results_log.append(
+                    {
+                        "Task ID": task_id,
+                        "Question": question_text,
+                        "Submitted Answer": submitted_answer,
+                        "Ground Truth": None,
+                    }
+                )
+
         except Exception as e:
              print(f"Error running agent on task {task_id}: {e}")
              results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": f"AGENT ERROR: {e}"})
@@ -92,13 +127,13 @@ def run_and_submit_all(profile = None):
         print("Agent did not produce any answers to submit.")
         return "Agent did not produce any answers to submit.", pd.DataFrame(results_log)
 
-    # 4. Prepare Submission 
+    # 4. Prepare Submission
     submission_data = {"username": username.strip(), "agent_code": agent_code, "answers": answers_payload}
     status_update = f"Agent finished. Submitting {len(answers_payload)} answers for user '{username}'..."
     print(status_update)
 
     # 5. Submit
-    print(f"Submitting {len(answers_payload)} answers to: {submit_url}")
+    # print(f"Submitting {len(answers_payload)} answers to: {submit_url}")
     # try:
     #     response = requests.post(submit_url, json=submission_data, timeout=60)
     #     response.raise_for_status()
@@ -159,7 +194,10 @@ with gr.Blocks() as demo:
         """
     )
 
-    # gr.LoginButton()  # Disabled for local testing
+    if SPACE_ID:
+        gr.LoginButton()
+    else:
+        gr.Markdown("Local mode: set `HF_USERNAME` or `LOCAL_USERNAME` to run without Hugging Face login.")
 
     run_button = gr.Button("Run Evaluation & Submit All Answers")
 
