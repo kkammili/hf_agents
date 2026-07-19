@@ -1,14 +1,16 @@
 import os
 
 import requests
+from dotenv import load_dotenv
 
 ROWS_BY_TASK_ID = {}
+load_dotenv()
 
 def _load_rows_by_task_id():
     if ROWS_BY_TASK_ID:
         return
 
-    token = os.getenv("HF_TOKEN") or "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"
+    token = os.getenv("HF_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     base_url = "https://datasets-server.huggingface.co/rows"
     params = {

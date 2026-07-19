@@ -1,2 +1,3 @@
 gradio[oauth]
 requests
+python-dotenv
