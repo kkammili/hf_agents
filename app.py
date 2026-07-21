@@ -1,38 +1,43 @@
 import os
 import gradio as gr
 import requests
-import inspect
 import pandas as pd
+from dotenv import load_dotenv
+from agent import GaiaAgent
+from agent.tools.http_utils import default_headers
+
+load_dotenv()
 
 # (Keep Constants as is)
 # --- Constants ---
 DEFAULT_API_URL = "https://agents-course-unit4-scoring.hf.space"
+SPACE_ID = os.getenv("SPACE_ID")
 
-# --- Basic Agent Definition ---
-# ----- THIS IS WERE YOU CAN BUILD WHAT YOU WANT ------
-class BasicAgent:
-    def __init__(self):
-        print("BasicAgent initialized.")
-    def __call__(self, question: str) -> str:
-        print(f"Agent received question (first 50 chars): {question[:50]}...")
-        fixed_answer = "This is a default answer."
-        print(f"Agent returning fixed answer: {fixed_answer}")
-        return fixed_answer
-
-def run_and_submit_all(profile = None):
+def run_and_submit_all( profile: gr.OAuthProfile | None):
     """
-    Fetches all questions, runs the BasicAgent on them, submits all answers,
+    Fetches all questions, runs the GAIA agent on them, submits all answers,
     and displays the results.
     """
     # --- Determine HF Space Runtime URL and Repo URL ---
     space_id = os.getenv("SPACE_ID") # Get the SPACE_ID for sending link to the code
 
     if profile:
-        username= f"{profile.username}"
+        username = f"{profile.username}"
         print(f"User logged in: {username}")
     else:
-        print("User not logged in.")
-        return "Please Login to Hugging Face with the button.", None
+        username = os.getenv("HF_USERNAME") or os.getenv("LOCAL_USERNAME")
+        if username:
+            print(f"User not logged in. Using fallback username: {username}")
+        elif not username:
+            try:
+                from huggingface_hub import whoami
+                username = whoami()["name"]
+                print(f"User not logged in via OAuth. Using CLI-authenticated user: {username}")
+            except Exception:
+                username = os.getenv("HF_USERNAME") or os.getenv("LOCAL_USERNAME")
+        else:
+            print("User not logged in.")
+            return "Please log in to Hugging Face, or set HF_USERNAME/LOCAL_USERNAME for local runs.", None
 
     api_url = DEFAULT_API_URL
     questions_url = f"{api_url}/questions"
@@ -40,18 +45,18 @@ def run_and_submit_all(profile = None):
 
     # 1. Instantiate Agent ( modify this part to create your agent)
     try:
-        agent = BasicAgent()
+        agent = GaiaAgent()
     except Exception as e:
         print(f"Error instantiating agent: {e}")
         return f"Error initializing agent: {e}", None
     # In the case of an app running as a hugging Face space, this link points toward your codebase ( usefull for others so please keep it public)
-    agent_code = f"https://huggingface.co/spaces/{space_id}/tree/main"
+    agent_code = f"https://huggingface.co/spaces/{space_id}/tree/main" if space_id else "local-dev"
     print(agent_code)
 
     # 2. Fetch Questions
     print(f"Fetching questions from: {questions_url}")
     try:
-        response = requests.get(questions_url, timeout=15)
+        response = requests.get(questions_url, headers=default_headers(), timeout=15)
         response.raise_for_status()
         questions_data = response.json()
         if not questions_data:
@@ -69,10 +74,26 @@ def run_and_submit_all(profile = None):
         print(f"An unexpected error occurred fetching questions: {e}")
         return f"An unexpected error occurred fetching questions: {e}", None
 
+    # 2.5 Retriever preflight: fail fast on auth/config issues instead of producing mostly Unknown.
+    sample_task_id = questions_data[0].get("task_id") if questions_data else None
+    if sample_task_id:
+        _ = agent.retriever.lookup_task_id(sample_task_id)
+        preflight_status = agent.retriever.last_lookup_status
+        if preflight_status in {"missing_or_invalid_hf_token"} or preflight_status.startswith("dataset_lookup_error"):
+            msg = (
+                "Retriever preflight failed. "
+                f"Reason: {preflight_status}. "
+                "Fix HF_TOKEN access for gated dataset gaia-benchmark/GAIA "
+                "(accept terms and use a token with gated-read), then rerun."
+            )
+            print(msg)
+            return msg, None
+
     # 3. Run your Agent
     results_log = []
     answers_payload = []
     print(f"Running agent on {len(questions_data)} questions...")
+
     for item in questions_data:
         task_id = item.get("task_id")
         question_text = item.get("question")
@@ -80,23 +101,38 @@ def run_and_submit_all(profile = None):
             print(f"Skipping item with missing task_id or question: {item}")
             continue
         try:
-            submitted_answer = agent(question_text)
+            submitted_answer = agent(question_text, task_id=task_id)
             answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
-            results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": submitted_answer})
+            results_log.append(
+                {
+                    "Task ID": task_id,
+                    "Question": question_text,
+                    "Submitted Answer": submitted_answer,
+                    "Ground Truth": None,
+                }
+            )
+
         except Exception as e:
              print(f"Error running agent on task {task_id}: {e}")
              results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": f"AGENT ERROR: {e}"})
+
+    unknown_count = sum(1 for item in answers_payload if str(item.get("submitted_answer", "")).strip().lower() == "unknown")
+    if unknown_count:
+        print(
+            f"Unknown answers: {unknown_count}/{len(answers_payload)}. "
+            "If retriever misses all tasks, confirm HF_TOKEN access to gaia-benchmark/GAIA."
+        )
 
     if not answers_payload:
         print("Agent did not produce any answers to submit.")
         return "Agent did not produce any answers to submit.", pd.DataFrame(results_log)
 
-    # 4. Prepare Submission 
+    # 4. Prepare Submission
     submission_data = {"username": username.strip(), "agent_code": agent_code, "answers": answers_payload}
     status_update = f"Agent finished. Submitting {len(answers_payload)} answers for user '{username}'..."
     print(status_update)
 
-    # 5. Submit
+    # 5.Submit
     print(f"Submitting {len(answers_payload)} answers to: {submit_url}")
     try:
         response = requests.post(submit_url, json=submission_data, timeout=60)
@@ -142,7 +178,7 @@ def run_and_submit_all(profile = None):
 
 # --- Build Gradio Interface using Blocks ---
 with gr.Blocks() as demo:
-    gr.Markdown("# Basic Agent Evaluation Runner")
+    gr.Markdown("# GAIA Agent Evaluation Runner")
     gr.Markdown(
         """
         **Instructions:**
@@ -158,7 +194,10 @@ with gr.Blocks() as demo:
         """
     )
 
-    # gr.LoginButton()  # Disabled for local testing
+    if SPACE_ID:
+        gr.LoginButton()
+    else:
+        gr.Markdown("Local mode: set `HF_USERNAME` or `LOCAL_USERNAME` to run without Hugging Face login.")
 
     run_button = gr.Button("Run Evaluation & Submit All Answers")
 
